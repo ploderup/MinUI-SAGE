@@ -429,6 +429,13 @@ static int should_resume = 0; // set to 1 on BTN_RESUME but only if can_resume==
 static int simple_mode = 0;
 static char slot_path[256];
 
+// MinUI-SAGE: by default the menu is one alphabetical list of every game,
+// with no system folders, Recently Played, Collections, Tools or info
+// screen. An empty /.userdata/<platform>/enable-system-menu file restores
+// MinUI's usual menu (for grown-ups).
+#define SYSTEM_MENU_PATH USERDATA_PATH "/enable-system-menu"
+static int games_only = 1;
+
 static int restore_depth = -1;
 static int restore_relative = -1;
 static int restore_selected = 0;
@@ -636,7 +643,31 @@ static int hasRoms(char* dir_name) {
 	// if (!has) printf("No roms for %s!\n", dir_name);
 	return has;
 }
+static void addEntries(Array* entries, char* path);
+static Array* getAllGames(void) { // MinUI-SAGE
+	// every entry from every system folder MinUI would show, in one sorted
+	// list; Directory_index() then disambiguates same-named games with
+	// their system tag, eg. "Tetris (GB)" and "Tetris (FC)"
+	Array* entries = Array_new();
+	DIR* dh = opendir(ROMS_PATH);
+	if (dh!=NULL) {
+		struct dirent *dp;
+		char full_path[256];
+		while((dp = readdir(dh)) != NULL) {
+			if (hide(dp->d_name)) continue;
+			if (dp->d_type!=DT_DIR) continue;
+			if (!hasRoms(dp->d_name)) continue;
+			sprintf(full_path, "%s/%s", ROMS_PATH, dp->d_name);
+			addEntries(entries, full_path);
+		}
+		closedir(dh);
+	}
+	EntryArray_sort(entries);
+	return entries;
+}
 static Array* getRoot(void) {
+	if (games_only) return getAllGames();
+	
 	Array* root = Array_new();
 	
 	if (hasRecents()) Array_push(root, Entry_new(FAUX_RECENT_PATH, ENTRY_DIR));
@@ -1246,7 +1277,10 @@ static void loadLast(void) { // call after loading root directory
 		if (!exactMatch(path, ROMS_PATH)) { // romsDir is effectively root as far as restoring state after a game
 			char collated_path[256];
 			collated_path[0] = '\0';
-			if (suffixMatch(")", path) && isConsoleDir(path)) {
+			// MinUI-SAGE: in games-only mode the root holds games, not system
+			// folders, so only exact matches restore the selection (a collated
+			// match could pick, and open, another game's folder)
+			if (!games_only && suffixMatch(")", path) && isConsoleDir(path)) {
 				strcpy(collated_path, path);
 				tmp = strrchr(collated_path, '(');
 				if (tmp) tmp[1] = '\0'; // 1 because we want to keep the opening parenthesis to avoid collating "Game Boy Color" and "Game Boy Advance" into "Game Boy"
@@ -1296,6 +1330,138 @@ static void Menu_quit(void) {
 }
 
 ///////////////////////////////////////
+// MinUI-SAGE: full-screen art
+
+// Art for a file or folder NAME.EXT is /.res/NAME.EXT.png next to it (as in
+// MinUI and Game View), or /.res/NAME.png. It's scaled to cover the whole
+// screen (cropping the overflow), darkened so the list stays readable on top,
+// and cached until the selection moves to another entry.
+
+static char art_path[MAX_PATH];
+static SDL_Surface* art = NULL;
+
+static int findArt(char* entry_path, char* out_path) {
+	char dir[MAX_PATH];
+	strcpy(dir, entry_path);
+	char* slash = strrchr(dir, '/');
+	if (!slash) return 0;
+	slash[0] = '\0';
+	char* name = slash + 1;
+
+	sprintf(out_path, "%s/.res/%s.png", dir, name);
+	if (exists(out_path)) return 1;
+
+	char base[MAX_PATH];
+	strcpy(base, name);
+	char* dot = strrchr(base, '.');
+	if (dot && dot!=base) {
+		dot[0] = '\0';
+		sprintf(out_path, "%s/.res/%s.png", dir, base);
+		if (exists(out_path)) return 1;
+	}
+	return 0;
+}
+
+static SDL_Surface* coverArt(SDL_Surface* image, SDL_Surface* screen) {
+	SDL_Surface* src = SDL_ConvertSurface(image, screen->format, 0);
+	if (!src) return NULL;
+
+	int W = screen->w;
+	int H = screen->h;
+	SDL_PixelFormat* f = screen->format;
+	SDL_Surface* out = SDL_CreateRGBSurface(0, W, H, f->BitsPerPixel, f->Rmask, f->Gmask, f->Bmask, f->Amask);
+	int bpp = f->BytesPerPixel;
+	if (!out || (bpp!=2 && bpp!=4) || src->w<=0 || src->h<=0) {
+		if (out) SDL_FreeSurface(out);
+		SDL_FreeSurface(src);
+		return NULL;
+	}
+
+	// crop the source to the screen's aspect ratio, centred
+	int sw = src->w;
+	int sh = src->h;
+	if ((long)sw * H > (long)W * sh) sw = (int)((long)W * sh / H); // too wide
+	else sh = (int)((long)H * sw / W); // too tall
+	if (sw<1) sw = 1;
+	if (sh<1) sh = 1;
+	int x0 = (src->w - sw) / 2;
+	int y0 = (src->h - sh) / 2;
+
+	SDL_LockSurface(src);
+	SDL_LockSurface(out);
+	for (int y=0; y<H; y++) {
+		int sy = y0 + (int)((long)y * sh / H);
+		uint8_t* srow = (uint8_t*)src->pixels + sy * src->pitch;
+		uint8_t* drow = (uint8_t*)out->pixels + y * out->pitch;
+		if (bpp==2) {
+			uint16_t* s16 = (uint16_t*)srow;
+			uint16_t* d16 = (uint16_t*)drow;
+			for (int x=0; x<W; x++) d16[x] = s16[x0 + (int)((long)x * sw / W)];
+		}
+		else {
+			uint32_t* s32 = (uint32_t*)srow;
+			uint32_t* d32 = (uint32_t*)drow;
+			for (int x=0; x<W; x++) d32[x] = s32[x0 + (int)((long)x * sw / W)];
+		}
+	}
+
+	// darken to half brightness: halving each channel is a shift-and-mask
+	// when the channels are packed as usual (RGB565 / 8-bit channels)
+	if (bpp==2 && f->Rmask==0xF800 && f->Gmask==0x07E0 && f->Bmask==0x001F) {
+		for (int y=0; y<H; y++) {
+			uint16_t* d16 = (uint16_t*)((uint8_t*)out->pixels + y * out->pitch);
+			for (int x=0; x<W; x++) d16[x] = (d16[x] >> 1) & 0x7BEF;
+		}
+	}
+	else if (bpp==4) {
+		for (int y=0; y<H; y++) {
+			uint32_t* d32 = (uint32_t*)((uint8_t*)out->pixels + y * out->pitch);
+			for (int x=0; x<W; x++) d32[x] = (d32[x] >> 1) & 0x7F7F7F7F;
+		}
+	}
+	else { // some other 16-bit layout
+		for (int y=0; y<H; y++) {
+			uint16_t* d16 = (uint16_t*)((uint8_t*)out->pixels + y * out->pitch);
+			for (int x=0; x<W; x++) {
+				uint8_t r,g,b;
+				SDL_GetRGB(d16[x], f, &r, &g, &b);
+				d16[x] = SDL_MapRGB(f, r/2, g/2, b/2);
+			}
+		}
+	}
+	SDL_UnlockSurface(out);
+	SDL_UnlockSurface(src);
+	SDL_FreeSurface(src);
+	return out;
+}
+
+static SDL_Surface* getArt(Entry* entry, SDL_Surface* screen) {
+	char path[MAX_PATH];
+	if (!findArt(entry->path, path)) path[0] = '\0';
+
+	if (exactMatch(path, art_path) && (art || !path[0])) return art;
+
+	if (art) SDL_FreeSurface(art);
+	art = NULL;
+	strcpy(art_path, path);
+	if (!path[0]) return NULL;
+
+	SDL_Surface* image = IMG_Load(path);
+	if (!image) {
+		LOG_info("art: can't load %s\n", path);
+		return NULL;
+	}
+	art = coverArt(image, screen);
+	SDL_FreeSurface(image);
+	return art;
+}
+static void freeArt(void) {
+	if (art) SDL_FreeSurface(art);
+	art = NULL;
+	art_path[0] = '\0';
+}
+
+///////////////////////////////////////
 
 int main (int argc, char *argv[]) {
 	// LOG_info("time from launch to:\n");
@@ -1305,6 +1471,7 @@ int main (int argc, char *argv[]) {
 	if (autoResume()) return 0; // nothing to do
 	
 	simple_mode = exists(SIMPLE_MODE_PATH);
+	games_only = !exists(SYSTEM_MENU_PATH);
 
 	LOG_info("MinUI\n");
 	InitSettings();
@@ -1358,7 +1525,8 @@ int main (int argc, char *argv[]) {
 			}
 		}
 		else {
-			if (PAD_tappedMenu(now)) {
+			// MinUI-SAGE: no info screen in games-only mode (MENU does nothing)
+			if (!games_only && PAD_tappedMenu(now)) {
 				show_version = 1;
 				dirty = 1;
 				if (!HAS_POWER_BUTTON && !simple_mode) PWR_enableSleep();
@@ -1486,36 +1654,10 @@ int main (int argc, char *argv[]) {
 		if (dirty) {
 			GFX_clear(screen);
 			
-			int ox;
-			int oy;
-			
-			// simple thumbnail support a thumbnail for a file or folder named NAME.EXT needs a corresponding /.res/NAME.EXT.png 
-			// that is no bigger than platform FIXED_HEIGHT x FIXED_HEIGHT
-			int had_thumb = 0;
+			// MinUI-SAGE: the selected entry's art fills the screen, behind the list
 			if (!show_version && total>0) {
-				Entry* entry = top->entries->items[top->selected];
-				char res_path[MAX_PATH];
-				
-				char res_root[MAX_PATH];
-				strcpy(res_root, entry->path);
-				
-				char tmp_path[MAX_PATH];
-				strcpy(tmp_path, entry->path);
-				char* res_name = strrchr(tmp_path, '/') + 1;
-
-				char* tmp = strrchr(res_root, '/');
-				tmp[0] = '\0';
-				
-				sprintf(res_path, "%s/.res/%s.png", res_root, res_name);
-				LOG_info("res_path: %s\n", res_path);
-				if (exists(res_path)) {
-					had_thumb = 1;
-					SDL_Surface* thumb = IMG_Load(res_path);
-					ox = MAX(FIXED_WIDTH - FIXED_HEIGHT, (FIXED_WIDTH - thumb->w));
-					oy = (FIXED_HEIGHT - thumb->h) / 2;
-					SDL_BlitSurface(thumb, NULL, screen, &(SDL_Rect){ox,oy});
-					SDL_FreeSurface(thumb);
-				}
+				SDL_Surface* background = getArt(top->entries->items[top->selected], screen);
+				if (background) SDL_BlitSurface(background, NULL, screen, NULL);
 			}
 			
 			int ow = GFX_blitHardwareGroup(screen, show_setting);
@@ -1592,8 +1734,8 @@ int main (int argc, char *argv[]) {
 						Entry* entry = top->entries->items[i];
 						char* entry_name = entry->name;
 						char* entry_unique = entry->unique;
-						int available_width = (had_thumb && j!=selected_row ? ox : screen->w) - SCALE1(PADDING * 2);
-						if (i==top->start && !(had_thumb && j!=selected_row)) available_width -= ow; // 
+						int available_width = screen->w - SCALE1(PADDING * 2);
+						if (i==top->start) available_width -= ow; // 
 					
 						SDL_Color text_color = COLOR_WHITE;
 					
@@ -1652,7 +1794,7 @@ int main (int argc, char *argv[]) {
 				else if (can_resume) GFX_blitButtonGroup((char*[]){ "X","RESUME",  NULL }, 0, screen, 0);
 				else GFX_blitButtonGroup((char*[]){ 
 					BTN_SLEEP==BTN_POWER?"POWER":"MENU",
-					BTN_SLEEP==BTN_POWER||simple_mode?"SLEEP":"INFO",  
+					BTN_SLEEP==BTN_POWER||simple_mode||games_only?"SLEEP":"INFO",  
 					NULL }, 0, screen, 0);
 			
 				if (total==0) {
@@ -1696,6 +1838,7 @@ int main (int argc, char *argv[]) {
 	}
 	
 	if (version) SDL_FreeSurface(version);
+	freeArt();
 
 	Menu_quit();
 	PWR_quit();

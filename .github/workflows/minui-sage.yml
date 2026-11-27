@@ -1,0 +1,37 @@
+name: build minui.elf (Miyoo Mini)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  miyoomini:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      # MinUI's own toolchain image (a buster container plus the prebuilt
+      # miyoomini buildroot toolchain from GitHub releases).
+      - name: Build the toolchain image
+        run: |
+          git clone --depth 1 https://github.com/shauninman/union-miyoomini-toolchain toolchain
+          docker build -t miyoomini-toolchain toolchain
+
+      - name: Build minui.elf
+        run: |
+          docker run --rm -v "$PWD/workspace":/root/workspace miyoomini-toolchain /bin/bash -c '
+            set -e
+            . /root/setup-env.sh
+            cd /root/workspace/all/minui
+            make PLATFORM=miyoomini
+          '
+          file workspace/all/minui/build/miyoomini/minui.elf
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: minui-sage-miyoomini
+          path: workspace/all/minui/build/miyoomini/minui.elf
