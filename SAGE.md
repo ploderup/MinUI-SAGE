@@ -18,6 +18,7 @@ kid-friendly Miyoo Mini Plus. Only the menu (`minui.elf`) changes:
   below the selection loaded ahead of time, so moving shows it at once; the
   list never waits for a picture to load.
 - **No info screen.** A MENU tap on the menu does nothing.
+- **Sleeps after 2.5 minutes** of no input on the menu, instead of 30 seconds.
 
 Create an empty file `/.userdata/miyoomini/enable-system-menu` to get MinUI's
 normal menu back (systems, Recently Played, Tools, info screen). Full-screen

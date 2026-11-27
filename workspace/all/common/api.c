@@ -1540,7 +1540,9 @@ void PWR_update(int* _dirty, int* _show_setting, PWR_callback_t before_sleep, PW
 		power_pressed_at = now;
 	}
 	
-	#define SLEEP_DELAY 30000 // 30 seconds
+	// MinUI-SAGE: 2.5 minutes (was 30 s). Only the menu (minui.elf) is built
+	// from this fork; the emulator frontend (minarch) stays stock.
+	#define SLEEP_DELAY 150000 // 2.5 minutes
 	if (now-last_input_at>=SLEEP_DELAY && PWR_preventAutosleep()) last_input_at = now;
 	
 	if (
