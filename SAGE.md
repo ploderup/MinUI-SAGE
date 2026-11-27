@@ -12,7 +12,10 @@ kid-friendly Miyoo Mini Plus. Only the menu (`minui.elf`) changes:
   `<system folder>/.res/<rom file name>.png` (eg.
   `Roms/Game Boy Advance (GBA)/.res/Pokemon Pinball.gba.png`), or without the
   ROM's extension (`.res/Pokemon Pinball.png`). Any size works: it's scaled to
-  cover the screen and the overflow is cropped, so 640×480 (4:3) fits exactly.
+  cover the screen and the overflow is cropped, so 4:3 images fit exactly.
+  Smaller images load faster: 320×240 is stretched to fill the 640×480
+  screen. While you scroll, the list moves straight away and the art appears
+  once the selection rests on a game for 0.15 s.
 - **No info screen.** A MENU tap on the menu does nothing.
 
 Create an empty file `/.userdata/miyoomini/enable-system-menu` to get MinUI's

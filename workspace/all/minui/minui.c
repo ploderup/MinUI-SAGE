@@ -1435,16 +1435,38 @@ static SDL_Surface* coverArt(SDL_Surface* image, SDL_Surface* screen) {
 	return out;
 }
 
-static SDL_Surface* getArt(Entry* entry, SDL_Surface* screen) {
+// Loading a picture takes a moment, so while the selection is moving the
+// list redraws straight away without art, and the art is loaded once the
+// selection has rested on an entry for ART_DELAY_MS.
+#define ART_DELAY_MS 150
+static char art_wanted[MAX_PATH]; // entry whose art we're waiting to load
+static unsigned long art_wanted_since = 0;
+static int art_pending = 0; // redraw once the delay is up
+
+static SDL_Surface* getArt(Entry* entry, SDL_Surface* screen, unsigned long now) {
 	char path[MAX_PATH];
 	if (!findArt(entry->path, path)) path[0] = '\0';
 
-	if (exactMatch(path, art_path) && (art || !path[0])) return art;
+	if (!path[0]) { // no art for this entry
+		if (art) SDL_FreeSurface(art);
+		art = NULL;
+		art_path[0] = '\0';
+		return NULL;
+	}
+	if (exactMatch(path, art_path)) return art; // cached (NULL if it failed to load)
+
+	if (!exactMatch(entry->path, art_wanted)) {
+		strcpy(art_wanted, entry->path);
+		art_wanted_since = now;
+	}
+	if (now - art_wanted_since < ART_DELAY_MS) {
+		art_pending = 1;
+		return NULL;
+	}
 
 	if (art) SDL_FreeSurface(art);
 	art = NULL;
 	strcpy(art_path, path);
-	if (!path[0]) return NULL;
 
 	SDL_Surface* image = IMG_Load(path);
 	if (!image) {
@@ -1507,6 +1529,12 @@ int main (int argc, char *argv[]) {
 		unsigned long now = SDL_GetTicks();
 		
 		PAD_poll();
+		
+		// MinUI-SAGE: draw the selected entry's art once it's waited long enough
+		if (art_pending && now - art_wanted_since >= ART_DELAY_MS) {
+			art_pending = 0;
+			dirty = 1;
+		}
 			
 		int selected = top->selected;
 		int total = top->entries->count;
@@ -1656,7 +1684,7 @@ int main (int argc, char *argv[]) {
 			
 			// MinUI-SAGE: the selected entry's art fills the screen, behind the list
 			if (!show_version && total>0) {
-				SDL_Surface* background = getArt(top->entries->items[top->selected], screen);
+				SDL_Surface* background = getArt(top->entries->items[top->selected], screen, now);
 				if (background) SDL_BlitSurface(background, NULL, screen, NULL);
 			}
 			
