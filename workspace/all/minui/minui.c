@@ -6,6 +6,7 @@
 #include <ctype.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <pthread.h>
 
 #include "defines.h"
 #include "api.h"
@@ -1334,11 +1335,38 @@ static void Menu_quit(void) {
 
 // Art for a file or folder NAME.EXT is /.res/NAME.EXT.png next to it (as in
 // MinUI and Game View), or /.res/NAME.png. It's scaled to cover the whole
-// screen (cropping the overflow), darkened so the list stays readable on top,
-// and cached until the selection moves to another entry.
+// screen (cropping the overflow) and darkened so the list stays readable on
+// top.
+//
+// Decoding and scaling a picture takes a noticeable moment on the Mini, so a
+// background thread does it, ahead of time: it keeps the art for the entries
+// within ART_RADIUS of the selection loaded (the selection's own first, then
+// outwards), so moving to the next game shows its art at once. The menu never
+// waits for it; when art it needs finishes loading, it redraws.
 
-static char art_path[MAX_PATH];
-static SDL_Surface* art = NULL;
+#define ART_RADIUS 4
+#define ART_WANT_MAX (ART_RADIUS * 2 + 1)
+#define ART_CACHE_MAX (ART_WANT_MAX + 2)
+
+typedef struct ArtSlot {
+	char path[MAX_PATH]; // "" = free
+	SDL_Surface* surface; // NULL while loading, or if it failed
+	int loading;
+} ArtSlot;
+
+// Shared with the loader thread, under art_mx. Only the main thread frees
+// surfaces (when evicting), and only slots that aren't loading, so a surface
+// the main thread is drawing can't disappear under it.
+static ArtSlot art_cache[ART_CACHE_MAX];
+static char art_want[ART_WANT_MAX][MAX_PATH]; // in priority order
+static int art_want_count = 0;
+static int art_loaded = 0; // set by the loader: something new to draw
+static int art_quit = 0;
+static pthread_mutex_t art_mx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t art_cv = PTHREAD_COND_INITIALIZER;
+static pthread_t art_thread;
+static int art_thread_started = 0;
+static SDL_Surface* art_screen = NULL; // only its format and size are used
 
 static int findArt(char* entry_path, char* out_path) {
 	char dir[MAX_PATH];
@@ -1435,52 +1463,128 @@ static SDL_Surface* coverArt(SDL_Surface* image, SDL_Surface* screen) {
 	return out;
 }
 
-// Loading a picture takes a moment, so while the selection is moving the
-// list redraws straight away without art, and the art is loaded once the
-// selection has rested on an entry for ART_DELAY_MS.
-#define ART_DELAY_MS 150
-static char art_wanted[MAX_PATH]; // entry whose art we're waiting to load
-static unsigned long art_wanted_since = 0;
-static int art_pending = 0; // redraw once the delay is up
-
-static SDL_Surface* getArt(Entry* entry, SDL_Surface* screen, unsigned long now) {
-	char path[MAX_PATH];
-	if (!findArt(entry->path, path)) path[0] = '\0';
-
-	if (!path[0]) { // no art for this entry
-		if (art) SDL_FreeSurface(art);
-		art = NULL;
-		art_path[0] = '\0';
-		return NULL;
+static ArtSlot* findSlot(char* path) { // under art_mx
+	for (int i=0; i<ART_CACHE_MAX; i++) {
+		if (art_cache[i].path[0] && exactMatch(art_cache[i].path, path)) return &art_cache[i];
 	}
-	if (exactMatch(path, art_path)) return art; // cached (NULL if it failed to load)
-
-	if (!exactMatch(entry->path, art_wanted)) {
-		strcpy(art_wanted, entry->path);
-		art_wanted_since = now;
-	}
-	if (now - art_wanted_since < ART_DELAY_MS) {
-		art_pending = 1;
-		return NULL;
-	}
-
-	if (art) SDL_FreeSurface(art);
-	art = NULL;
-	strcpy(art_path, path);
-
-	SDL_Surface* image = IMG_Load(path);
-	if (!image) {
-		LOG_info("art: can't load %s\n", path);
-		return NULL;
-	}
-	art = coverArt(image, screen);
-	SDL_FreeSurface(image);
-	return art;
+	return NULL;
 }
-static void freeArt(void) {
-	if (art) SDL_FreeSurface(art);
-	art = NULL;
-	art_path[0] = '\0';
+
+static void* artLoader(void* arg) {
+	(void)arg;
+	pthread_mutex_lock(&art_mx);
+	while (!art_quit) {
+		// the most wanted art that isn't loaded yet, and a free slot for it
+		char* path = NULL;
+		for (int i=0; i<art_want_count && !path; i++) {
+			if (!findSlot(art_want[i])) path = art_want[i];
+		}
+		ArtSlot* slot = NULL;
+		for (int i=0; path && i<ART_CACHE_MAX; i++) {
+			if (!art_cache[i].path[0]) slot = &art_cache[i];
+		}
+		if (!path || !slot) {
+			pthread_cond_wait(&art_cv, &art_mx);
+			continue;
+		}
+
+		strcpy(slot->path, path);
+		slot->surface = NULL;
+		slot->loading = 1;
+		char load_path[MAX_PATH];
+		strcpy(load_path, path);
+		pthread_mutex_unlock(&art_mx);
+
+		SDL_Surface* surface = NULL;
+		SDL_Surface* image = IMG_Load(load_path);
+		if (image) {
+			surface = coverArt(image, art_screen);
+			SDL_FreeSurface(image);
+		}
+		else LOG_info("art: can't load %s\n", load_path);
+
+		pthread_mutex_lock(&art_mx);
+		slot->surface = surface; // the main thread doesn't evict loading slots
+		slot->loading = 0;
+		art_loaded = 1;
+	}
+	pthread_mutex_unlock(&art_mx);
+	return NULL;
+}
+
+static void startArt(SDL_Surface* screen) {
+	art_screen = screen;
+	if (pthread_create(&art_thread, NULL, artLoader, NULL)==0) art_thread_started = 1;
+	else LOG_info("art: can't start the loader thread\n");
+}
+
+// Ask for the art around the selection, drop art that's no longer near it,
+// and return the selection's art if it's ready (NULL if it's not, or there's
+// none). Main thread only.
+static SDL_Surface* getArt(Directory* dir) {
+	char want[ART_WANT_MAX][MAX_PATH];
+	int count = 0;
+	char path[MAX_PATH];
+	int total = dir->entries->count;
+	for (int d=0; d<=ART_RADIUS; d++) {
+		for (int sign=1; sign>=-1; sign-=2) {
+			if (d==0 && sign<0) continue;
+			int i = dir->selected + d * sign;
+			if (i<0 || i>=total) continue;
+			Entry* entry = dir->entries->items[i];
+			if (findArt(entry->path, path)) strcpy(want[count++], path);
+			else if (d==0) want[count++][0] = '\0'; // keep the selection's spot first
+		}
+	}
+	int has_art = count>0 && want[0][0];
+
+	SDL_Surface* surface = NULL;
+	pthread_mutex_lock(&art_mx);
+	art_want_count = 0;
+	for (int i=0; i<count; i++) {
+		if (want[i][0]) strcpy(art_want[art_want_count++], want[i]);
+	}
+	for (int i=0; i<ART_CACHE_MAX; i++) {
+		ArtSlot* slot = &art_cache[i];
+		if (!slot->path[0] || slot->loading) continue;
+		int wanted = 0;
+		for (int j=0; j<art_want_count && !wanted; j++) wanted = exactMatch(slot->path, art_want[j]);
+		if (!wanted) {
+			if (slot->surface) SDL_FreeSurface(slot->surface);
+			slot->surface = NULL;
+			slot->path[0] = '\0';
+		}
+	}
+	if (has_art) {
+		ArtSlot* slot = findSlot(want[0]);
+		if (slot) surface = slot->surface;
+	}
+	pthread_cond_signal(&art_cv);
+	pthread_mutex_unlock(&art_mx);
+	return surface; // stays valid until the next getArt() call
+}
+
+static int takeArtLoaded(void) { // main thread: has the loader finished something?
+	pthread_mutex_lock(&art_mx);
+	int loaded = art_loaded;
+	art_loaded = 0;
+	pthread_mutex_unlock(&art_mx);
+	return loaded;
+}
+
+static void quitArt(void) {
+	if (art_thread_started) {
+		pthread_mutex_lock(&art_mx);
+		art_quit = 1;
+		pthread_cond_signal(&art_cv);
+		pthread_mutex_unlock(&art_mx);
+		pthread_join(art_thread, NULL);
+	}
+	for (int i=0; i<ART_CACHE_MAX; i++) {
+		if (art_cache[i].surface) SDL_FreeSurface(art_cache[i].surface);
+		art_cache[i].surface = NULL;
+		art_cache[i].path[0] = '\0';
+	}
 }
 
 ///////////////////////////////////////
@@ -1510,6 +1614,7 @@ int main (int argc, char *argv[]) {
 	
 	SDL_Surface* version = NULL;
 	
+	startArt(screen); // MinUI-SAGE
 	Menu_init();
 	// LOG_info("- menu init: %lu\n", SDL_GetTicks() - main_begin);
 	
@@ -1530,11 +1635,8 @@ int main (int argc, char *argv[]) {
 		
 		PAD_poll();
 		
-		// MinUI-SAGE: draw the selected entry's art once it's waited long enough
-		if (art_pending && now - art_wanted_since >= ART_DELAY_MS) {
-			art_pending = 0;
-			dirty = 1;
-		}
+		// MinUI-SAGE: redraw when the art loader has finished a picture
+		if (takeArtLoaded()) dirty = 1;
 			
 		int selected = top->selected;
 		int total = top->entries->count;
@@ -1684,7 +1786,7 @@ int main (int argc, char *argv[]) {
 			
 			// MinUI-SAGE: the selected entry's art fills the screen, behind the list
 			if (!show_version && total>0) {
-				SDL_Surface* background = getArt(top->entries->items[top->selected], screen, now);
+				SDL_Surface* background = getArt(top);
 				if (background) SDL_BlitSurface(background, NULL, screen, NULL);
 			}
 			
@@ -1866,7 +1968,7 @@ int main (int argc, char *argv[]) {
 	}
 	
 	if (version) SDL_FreeSurface(version);
-	freeArt();
+	quitArt();
 
 	Menu_quit();
 	PWR_quit();
